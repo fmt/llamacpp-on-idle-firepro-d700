@@ -1,0 +1,344 @@
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 0d18a5f01..81255063e 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1056,7 +1056,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+                     nr1 = 1;
+                     suffix = "_short";
+                 } else {
+-                    nsg = std::min(4, (ne00 + 127) / 128);
++                    nsg = 1;
+                     nr0 = 2;
+                     nr1 = 1;
+                     smem = 32*sizeof(float)*nr0;
+@@ -2819,3 +2819,14 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_count_equal(ggml
+ 
+     return res;
+ }
++
++
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_q4r(ggml_metal_library_t lib) {
++    const char * base = "kernel_mul_mv_q4_0_r_f32";
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, base);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, base, base, nullptr);
++    }
++    return res;
++}
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
+index 7eefdd1b4..6bb5fb456 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -97,7 +97,7 @@ void ggml_metal_pipeline_free(ggml_metal_pipeline_t pipeline) {
+ }
+ 
+ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_with_params pipeline) {
+-    return pipeline.pipeline->obj.maxTotalThreadsPerThreadgroup;
++    return ((int)(pipeline.pipeline->obj.maxTotalThreadsPerThreadgroup) < 32 ? (int)(pipeline.pipeline->obj.maxTotalThreadsPerThreadgroup) : 32); // CAP32
+ }
+ 
+ //
+@@ -1117,7 +1117,6 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
+         if (dev->mtl_device == nil) {
+             {
+                 // local patch: pick a specific GPU with GGML_METAL_GPU_INDEX
+-                // (unset or out of range: fall back to the macOS default GPU)
+                 NSArray<id<MTLDevice>> * all_devs = MTLCopyAllDevices();
+                 const char * gpu_env = getenv("GGML_METAL_GPU_INDEX");
+                 int gpu_idx = gpu_env ? atoi(gpu_env) : -1;
+@@ -1150,6 +1149,7 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
+ 
+                 dev->props.has_simdgroup_reduction  = [dev->mtl_device supportsFamily:MTLGPUFamilyApple7];
+                 dev->props.has_simdgroup_reduction |= [dev->mtl_device supportsFamily:MTLGPUFamilyMetal3_GGML];
++                dev->props.has_simdgroup_reduction = true; // EXPERIMENT
+ 
+                 dev->props.has_simdgroup_mm = [dev->mtl_device supportsFamily:MTLGPUFamilyApple7];
+                 dev->props.has_unified_memory = dev->mtl_device.hasUnifiedMemory;
+@@ -2402,6 +2402,47 @@ void ggml_metal_buffer_memset_tensor(ggml_metal_buffer_t buf, struct ggml_tensor
+     }
+ }
+ 
++
++#define GGML_METAL_Q4R_MAGIC ((void *)(uintptr_t) 0x51345231)
++
++static bool ggml_metal_q4r_enabled(void) {
++    static int en = -1;
++    if (en < 0) {
++        const char * s = getenv("GGML_METAL_Q4REPACK");
++        en = (s && s[0] == '1') ? 1 : 0;
++    }
++    return en == 1;
++}
++
++static bool ggml_metal_q4r_eligible(const struct ggml_tensor * t) {
++    return ggml_metal_q4r_enabled() &&
++           t->type == GGML_TYPE_Q4_0 && t->view_src == NULL &&
++           t->ne[2] == 1 && t->ne[3] == 1 &&
++           t->ne[0] % 32 == 0 && t->ne[1] % 4 == 0 &&
++           (strncmp(t->name, "blk.", 4) == 0 || strcmp(t->name, "output.weight") == 0);
++}
++
++bool ggml_metal_q4r_active(const struct ggml_tensor * t) {
++    return t->extra == GGML_METAL_Q4R_MAGIC && t->view_src == NULL;
++}
++
++// native: [rows*nb] x { half d; uchar qs[16]; }   repacked: [rows*nb] x qs[16], then [rows*nb] x half d
++static void ggml_metal_q4r_repack(const struct ggml_tensor * t, const void * src, void * dst) {
++    const size_t n = (size_t) (t->ne[0] / 32) * (size_t) t->ne[1];
++    const uint8_t * s  = (const uint8_t *) src;
++    uint8_t       * qs = (uint8_t *) dst;
++    uint8_t       * sc = (uint8_t *) dst + n*16;
++    for (size_t i = 0; i < n; i++) {
++        memcpy(sc + i*2,  s + i*18,     2);
++        memcpy(qs + i*16, s + i*18 + 2, 16);
++    }
++    static int cnt = 0;
++    cnt++;
++    if (cnt <= 2 || cnt % 64 == 0 || strcmp(t->name, "output.weight") == 0) {
++        fprintf(stderr, "q4r repacked #%d %s [%lld x %lld]\n", cnt, t->name, (long long) t->ne[0], (long long) t->ne[1]);
++    }
++}
++
+ void ggml_metal_buffer_set_tensor(ggml_metal_buffer_t buf, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+     if (buf->is_shared) {
+         memcpy((char *) tensor->data + offset, data, size);
+@@ -2411,10 +2452,17 @@ void ggml_metal_buffer_set_tensor(ggml_metal_buffer_t buf, struct ggml_tensor *
+     @autoreleasepool {
+         // src
+         void * data_ptr = (void *)(uintptr_t) data; // "const cast" the src data
+-        id<MTLBuffer> buf_src = [buf->dev->mtl_device newBufferWithBytesNoCopy:data_ptr
+-                                                               length:size
+-                                                              options:MTLResourceStorageModeShared
+-                                                          deallocator:nil];
++        id<MTLBuffer> buf_src = nil;
++        if (ggml_metal_q4r_eligible(tensor)) {
++            GGML_ASSERT(offset == 0 && size == ggml_nbytes(tensor) && "GGML_METAL_Q4REPACK needs whole-tensor uploads");
++            void * q4r_tmp = malloc(size);
++            ggml_metal_q4r_repack(tensor, data, q4r_tmp);
++            buf_src = [buf->dev->mtl_device newBufferWithBytes:q4r_tmp length:size options:MTLResourceStorageModeShared];
++            free(q4r_tmp);
++            tensor->extra = GGML_METAL_Q4R_MAGIC;
++        } else {
++            buf_src = [buf->dev->mtl_device newBufferWithBytesNoCopy:data_ptr length:size options:MTLResourceStorageModeShared deallocator:nil];
++        }
+ 
+         GGML_ASSERT(buf_src);
+ 
+@@ -2459,6 +2507,7 @@ void ggml_metal_buffer_set_tensor(ggml_metal_buffer_t buf, struct ggml_tensor *
+ }
+ 
+ void ggml_metal_buffer_get_tensor(ggml_metal_buffer_t buf, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size) {
++    GGML_ASSERT(!ggml_metal_q4r_active(tensor) && "reading back a repacked tensor is not supported");
+     if (buf->is_shared) {
+         memcpy(data, (const char *) tensor->data + offset, size);
+         return;
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index 7fd9d97cf..d0c62c388 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -25,80 +25,80 @@
+ // TODO: for optimal performance, become function of the device and work size
+ 
+ #define N_R0_Q1_0 8
+-#define N_SG_Q1_0 2
++#define N_SG_Q1_0 1
+ 
+ #define N_R0_Q2_0 8
+-#define N_SG_Q2_0 2
++#define N_SG_Q2_0 1
+ 
+ #define N_R0_Q4_0 4
+-#define N_SG_Q4_0 2
++#define N_SG_Q4_0 1
+ 
+ #define N_R0_Q4_1 4
+-#define N_SG_Q4_1 2
++#define N_SG_Q4_1 1
+ 
+ #define N_R0_Q5_0 4
+-#define N_SG_Q5_0 2
++#define N_SG_Q5_0 1
+ 
+ #define N_R0_Q5_1 4
+-#define N_SG_Q5_1 2
++#define N_SG_Q5_1 1
+ 
+ #define N_R0_Q8_0 2
+-#define N_SG_Q8_0 4
++#define N_SG_Q8_0 1
+ 
+ #define N_R0_MXFP4 2
+-#define N_SG_MXFP4 2
++#define N_SG_MXFP4 1
+ 
+ #define N_R0_Q2_K 4
+-#define N_SG_Q2_K 2
++#define N_SG_Q2_K 1
+ 
+ #define N_R0_Q3_K 2
+-#define N_SG_Q3_K 2
++#define N_SG_Q3_K 1
+ 
+ #define N_R0_Q4_K 2
+-#define N_SG_Q4_K 2
++#define N_SG_Q4_K 1
+ 
+ #define N_R0_Q5_K 1
+-#define N_SG_Q5_K 2
++#define N_SG_Q5_K 1
+ 
+ #define N_R0_Q6_K 2
+-#define N_SG_Q6_K 2
++#define N_SG_Q6_K 1
+ 
+ #define N_R0_IQ1_S 4
+-#define N_SG_IQ1_S 2
++#define N_SG_IQ1_S 1
+ #define N_R0_IQ1_S_SPLIT 8
+ 
+ #define N_R0_IQ1_M 4
+-#define N_SG_IQ1_M 2
++#define N_SG_IQ1_M 1
+ #define N_R0_IQ1_M_SPLIT 8
+ 
+ #define N_R0_IQ2_XXS 4
+-#define N_SG_IQ2_XXS 2
++#define N_SG_IQ2_XXS 1
+ #define N_R0_IQ2_XXS_SPLIT 8
+ 
+ #define N_R0_IQ2_XS 4
+-#define N_SG_IQ2_XS 2
++#define N_SG_IQ2_XS 1
+ #define N_R0_IQ2_XS_SPLIT 8
+ 
+ #define N_R0_IQ2_S 4
+-#define N_SG_IQ2_S 2
++#define N_SG_IQ2_S 1
+ #define N_R0_IQ2_S_SPLIT 8
+ 
+ #define N_R0_IQ3_XXS 4
+-#define N_SG_IQ3_XXS 2
++#define N_SG_IQ3_XXS 1
+ #define N_R0_IQ3_XXS_SPLIT 8
+ 
+ #define N_R0_IQ3_S 4
+-#define N_SG_IQ3_S 2
++#define N_SG_IQ3_S 1
+ #define N_R0_IQ3_S_SPLIT 8
+ 
+ #define N_R0_IQ4_NL 2
+-#define N_SG_IQ4_NL 2
++#define N_SG_IQ4_NL 1
+ 
+ #define N_R0_IQ4_XS 2
+-#define N_SG_IQ4_XS 2
++#define N_SG_IQ4_XS 1
+ 
+ #define N_R0_TQ2_0 4
+-#define N_SG_TQ2_0 2
++#define N_SG_TQ2_0 1
+ 
+ // function constants offsets
+ #define FC_FLASH_ATTN_EXT_PAD          100
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 5c93bc4f0..55af27b72 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -2515,6 +2515,9 @@ int ggml_metal_op_fwht(ggml_metal_op_t ctx, int idx) {
+     return 1;
+ }
+ 
++extern "C" bool ggml_metal_q4r_active(const struct ggml_tensor * t);
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_q4r(ggml_metal_library_t lib);
++
+ int ggml_metal_op_pool_2d(ggml_metal_op_t ctx, int idx) {
+     ggml_tensor * op = ctx->node(idx);
+ 
+@@ -2707,6 +2710,17 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
+         /*.r3   =*/ r3,
+     };
+ 
++    if (ggml_metal_q4r_active(op->src[0])) {
++        auto pipeline_q4r = ggml_metal_library_get_pipeline_mul_mv_q4r(lib);
++        ggml_metal_encoder_set_pipeline(enc, pipeline_q4r);
++        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
++        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
++        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
++        ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + 3)/4, ne11, ne12*ne13, 64, 1, 1);
++        return 1;
++    }
++
+     ggml_metal_encoder_set_pipeline(enc, pipeline);
+     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+@@ -2730,6 +2744,10 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
+ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
+     ggml_tensor * op = ctx->node(idx);
+ 
++    if (ggml_metal_q4r_active(op->src[0]) && op->src[1]->type == GGML_TYPE_F32) {
++        return ggml_metal_op_mul_mat_mv(ctx, idx);
++    }
++
+     ggml_metal_library_t lib = ctx->lib;
+     ggml_metal_encoder_t enc = ctx->enc;
+ 
+diff --git a/ggml/src/ggml-metal/kernels/mul_mv.metal b/ggml/src/ggml-metal/kernels/mul_mv.metal
+index de9d76ff6..b065625d3 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mv.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv.metal
+@@ -3428,3 +3428,53 @@ template [[host_name("kernel_mul_mv_id_iq2_s_f32")]]   kernel kernel_mul_mv_id_t
+ template [[host_name("kernel_mul_mv_id_iq4_nl_f32")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_nl_f32_impl <N_R0_IQ4_NL>>>;
+ template [[host_name("kernel_mul_mv_id_iq4_xs_f32")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_xs_f32_impl <N_R0_IQ4_XS>>>;
+ template [[host_name("kernel_mul_mv_id_tq2_0_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_tq2_0_f32_impl  <N_R0_TQ2_0>>>;
++
++
++// q4_0 matvec on repacked weights: 64 lanes (one hardware wave on GCN) x 4 rows.
++// src0 layout: [rows*nb][16 bytes of quants], then [rows*nb][half scale]
++static inline float q4r_dot(uint4 q, float d, thread const float4 * yl, thread const float4 * yh) {
++    float s = 0;
++    for (int i = 0; i < 4; i++) {
++        uint w = q[i];
++        float4 lo = float4(float(w & 0xF), float((w >> 8) & 0xF), float((w >> 16) & 0xF), float((w >> 24) & 0xF)) - 8.0f;
++        float4 hi = float4(float((w >> 4) & 0xF), float((w >> 12) & 0xF), float((w >> 20) & 0xF), float((w >> 28) & 0xF)) - 8.0f;
++        s += dot(lo, yl[i]) + dot(hi, yh[i]);
++    }
++    return s * d;
++}
++
++kernel void kernel_mul_mv_q4_0_r_f32(
++        constant ggml_metal_kargs_mul_mv & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        uint3 tgpig [[threadgroup_position_in_grid]],
++        uint3 tpitg [[thread_position_in_threadgroup]]) {
++    const uint lane = tpitg.x;
++    const uint nb  = (uint) args.ne00 / 32;
++    const uint r0  = tgpig.x * 4;
++    const uint r1  = tgpig.y;
++    const uint im  = tgpig.z;
++    const uint i12 = im % (uint) args.ne12;
++    const uint i13 = im / (uint) args.ne12;
++
++    device const float4 * y  = (device const float4 *) (src1 + (ulong) r1*args.nb11 + (ulong) i12*args.nb12 + (ulong) i13*args.nb13);
++    device const uint4  * qs = (device const uint4  *) src0;
++    device const half   * sc = (device const half   *) (src0 + (ulong) args.ne01 * nb * 16);
++
++    float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
++    for (uint b = lane; b < nb; b += 64) {
++        float4 yl[4], yh[4];
++        for (int i = 0; i < 4; i++) { yl[i] = y[b*8 + i]; yh[i] = y[b*8 + 4 + i]; }
++        a0 += q4r_dot(qs[(r0 + 0)*nb + b], float(sc[(r0 + 0)*nb + b]), yl, yh);
++        a1 += q4r_dot(qs[(r0 + 1)*nb + b], float(sc[(r0 + 1)*nb + b]), yl, yh);
++        a2 += q4r_dot(qs[(r0 + 2)*nb + b], float(sc[(r0 + 2)*nb + b]), yl, yh);
++        a3 += q4r_dot(qs[(r0 + 3)*nb + b], float(sc[(r0 + 3)*nb + b]), yl, yh);
++    }
++    a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
++
++    device float * dst_f32 = (device float *) dst + (ulong) im*args.ne0*args.ne1 + (ulong) r1*args.ne0;
++    if (lane == 0) {
++        dst_f32[r0 + 0] = a0; dst_f32[r0 + 1] = a1; dst_f32[r0 + 2] = a2; dst_f32[r0 + 3] = a3;
++    }
++}
