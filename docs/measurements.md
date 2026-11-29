@@ -86,7 +86,7 @@ An old llama.cpp build from January 2024 (commit 9b75cb2b3) produced garbage and
 
 Greedy decoding (`--temp 0 -s 1`), repack on against CPU: 3 of 4 short prompts (24 to 80 tokens) matched token for token, and the 1685 token prompt matched. The fourth (a Portuguese translation) differs by one word, and the same word flips with repack off, so the drift is not specific to the repack kernel. SUSPECTED reason: the CPU quantizes activations to Q8_0 for Q4_0 dot products and the GPU kernels use F32. Not verified. A 12 token check with repack off also matched.
 
-Output layer change (Q6_K to Q4_0): file 128 MiB smaller, decode 15.5 to 19.1. Greedy output on 3 prompts: 2 matched the old file on the CPU and 1 differed from line 4 on (same opening, different later sentence, both sensible).
+Output layer change (Q6_K to Q4_0): file 134 MiB smaller, decode 15.5 to 19.1. Greedy output on 3 prompts: 2 matched the old file on the CPU and 1 differed from line 4 on (same opening, different later sentence, both sensible).
 
 Perplexity on 6 chunks of 512 tokens of llama.cpp C++ source, GPU path: 2.2837 +/- 0.107 with the Q6_K output layer, 2.2822 +/- 0.107 with Q4_0. No difference outside the noise, on one text type and about 3k tokens.
 

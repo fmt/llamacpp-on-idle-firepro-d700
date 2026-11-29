@@ -21,7 +21,7 @@ Only `llama-bench` and `llama-completion` were run during testing. The `chat` an
 | Backend | Metal, with patches 0001 and 0002 from this repo |
 | Model (original test) | Qwen2.5 7B Instruct, Q4_K_M (about 4.7 GB) |
 | Model (fast path) | Qwen2.5-Coder-7B-Instruct, Q4_0 (official GGUF) |
-| Model (fast path, optional) | Same file with the output layer requantized from Q6_K to Q4_0 (128 MiB smaller) |
+| Model (fast path, optional) | Same file with the output layer requantized from Q6_K to Q4_0 (134 MiB smaller) |
 | Patch 0002 | GCN SIMD64 workarounds and Q4_0 repack, enabled with `GGML_METAL_Q4REPACK=1` |
 | Homebrew status | Intel Mac, unsupported (no bottles, formulas build from source) |
 
@@ -123,7 +123,7 @@ mkdir -p ~/ai_models && cd ~/ai_models
 curl -L -O "https://huggingface.co/Qwen/Qwen2.5-Coder-7B-Instruct-GGUF/resolve/main/qwen2.5-coder-7b-instruct-q4_0.gguf"
 ```
 
-Optional: requantize the output layer from Q6_K to Q4_0. This made the file 128 MiB smaller and decode went from 15.5 to 19.1 t/s. Perplexity on 6 chunks of 512 tokens of llama.cpp C++ source was 2.2837 +/- 0.107 with the Q6_K output layer and 2.2822 +/- 0.107 with Q4_0, no difference outside the noise (one text type, about 3k tokens).
+Optional: requantize the output layer from Q6_K to Q4_0. This made the file 134 MiB smaller and decode went from 15.5 to 19.1 t/s. Perplexity on 6 chunks of 512 tokens of llama.cpp C++ source was 2.2837 +/- 0.107 with the Q6_K output layer and 2.2822 +/- 0.107 with Q4_0, no difference outside the noise (one text type, about 3k tokens).
 
 ```bash
 scripts/quantize.sh ~/ai_models/qwen2.5-coder-7b-instruct-q4_0.gguf \
